@@ -135,6 +135,14 @@ def grab(
             "conflicting flags: --cue resolves its own timestamps from the "
             f"captions ({cue!r}); drop --at or drop --cue"
         )
+    if cue and list_cues:
+        # --list-cues prints the whole index; --cue searches it and extracts
+        # frames. Silently ignoring the search text would look like a search
+        # that found nothing, so the combination is refused instead.
+        raise click.ClickException(
+            f"conflicting flags: --list-cues prints every caption and never "
+            f"searches ({cue!r}); drop --cue or drop --list-cues"
+        )
 
     try:
         yt_dlp = resolve_binary("yt-dlp")
