@@ -254,6 +254,7 @@ def _grab_all(
         except VideoUnavailable as exc:
             raise click.ClickException(str(exc)) from exc
 
+        seen_notes: set[tuple[int, int]] = set()
         for stamp in seconds:
             name = frame_filename(stamp, image_format)
             out_path = out_dir / name
@@ -261,10 +262,12 @@ def _grab_all(
                 frame = extract_frame(video_path, stamp, out_path, ffmpeg)
             except VideoUnavailable as exc:
                 raise click.ClickException(str(exc)) from exc
-            note = _resolution_note(frame.width, frame.height)
+            key = (frame.width, frame.height)
+            if key not in seen_notes:
+                seen_notes.add(key)
+                if note := _resolution_note(*key):
+                    click.echo(note, err=True)
             click.echo(f"{out_path}  ({frame.width}x{frame.height})")
-            if note:
-                click.echo(note, err=True)
     _print_done(out_dir, len(seconds))
 
 
