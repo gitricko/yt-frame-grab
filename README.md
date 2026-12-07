@@ -56,10 +56,14 @@ or `--list-cues` is required.
   than a guess at a number.
 - **`--list-cues`** - print the whole caption index (one line per cue) and
   exit without downloading the video, so you can see what is available first.
+  `--at` and `--cue` pick the frames to grab, so they cannot be combined
+  with `--list-cues`; the tool says so instead of guessing.
 - **`--out DIR`** - where frames are written (default: current directory;
   created if missing).
 - **`--format png|jpg`** - output image type (default: `png`).
-- **`--lang LANG`** - caption language (default: `en`).
+- **`--lang LANG`** - caption language (default: `en`). The track is
+  requested in that language, and a track in a different language is never
+  used in its place.
 
 ### Worked example
 
@@ -105,12 +109,20 @@ same moment can never overwrite each other:
 - sub-second: the milliseconds are appended, `f030m07s230.png` is 30:07.230
 - the `--format` flag picks the extension (`f030m07s230.jpg`)
 
-Filenames are written through a `.partial` file and renamed into place only
-once the frame is verified, so an interrupted run never leaves a half image
-in the output directory.
+Filenames are written through a per-extraction `.partial` file and moved into
+place only once the frame is verified, so an interrupted run never leaves a
+half image in the output directory and two runs grabbing the same moment
+never share an in-flight file.
 
 If the same moment is requested twice (`--at 90,1:30` are both 90 seconds),
 one frame is written and the repeat is noted on stderr rather than hidden.
+Two requests that round to the same millisecond (`--at 1.0001,1.0002`) count
+as the same moment, because the filename cannot tell them apart.
+
+If the destination file already exists - because you grabbed the same moment
+from another video, or ran the tool twice into the same directory - the tool
+refuses to replace it and says so. Delete the old file or choose another
+`--out` directory; nothing is ever overwritten silently.
 
 ## How it stays out of the way of YouTube's bot checks
 
