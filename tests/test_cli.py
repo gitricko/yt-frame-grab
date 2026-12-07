@@ -65,7 +65,11 @@ def stub_captions(monkeypatch):
 
 @pytest.fixture
 def stub_download(tmp_path, monkeypatch):
-    """Point download_video at a local 4-second clip built with ffmpeg."""
+    """Point download_video at a local 150-second clip built with ffmpeg.
+
+    The clip must cover every timestamp the tests extract (up to 120s, from the
+    2:00 case), matching the session fixture in conftest.py.
+    """
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         pytest.skip("ffmpeg not on PATH")
@@ -79,7 +83,7 @@ def stub_download(tmp_path, monkeypatch):
             "-f",
             "lavfi",
             "-i",
-            "testsrc=size=320x180:rate=10:duration=4",
+            "testsrc=size=320x180:rate=10:duration=150",
             "-pix_fmt",
             "yuv420p",
             "-y",
