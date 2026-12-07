@@ -81,10 +81,11 @@ $ yt-frame-grab gJLKVsIqiTE --cue "mean reversion" --out frames
    30:07  new high, a lot of day trading rules like mean reversion, um fair val...
    30:10  like mean reversion, um fair value gaps,
    ...
-frames/f030m07s.png  (640x360)
-frames/f030m10s230.png  (640x360)
+frames/f030m07s230.png  (640x360)
+frames/f030m10s380.png  (640x360)
 ...
 wrote 24 frame(s) to frames
+note: frames are 640x360 (<= 360p); the YouTube client paths this tool uses cap the video there. Returning the full-resolution frame needs a PO token or signed-in cookies - see the Known limitations section of the README.
 
 # 3. Or name the moments yourself - the comma list and the hour format both work:
 $ yt-frame-grab gJLKVsIqiTE --at 90,1:30,2:05:11 --out frames
