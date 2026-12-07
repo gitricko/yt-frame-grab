@@ -1,0 +1,42 @@
+# Byte-compiled / cached
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+sdist/
+wheels/
+*.egg-info/
+*.egg
+.eggs/
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.mypy_cache/
+
+# Unless a test fixture is deliberately committed, ignored like any other output
+*.png
+!tests/**/*.png
+*.jpg
+!tests/**/*.jpg
+
+# Editor / OS cruft
+.idea/
+.vscode/
+*.swp
+.DS_Store
