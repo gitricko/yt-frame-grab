@@ -310,6 +310,24 @@ def test_conflicting_at_and_cue_are_rejected(runner, fake_yt_dlp, monkeypatch):
     assert fetched == [], "the cue search must not run when --at is present"
 
 
+def test_conflicting_cue_and_list_cues_are_rejected(runner, fake_yt_dlp, monkeypatch):
+    """--cue with --list-cues must fail instead of silently ignoring the search."""
+    import yt_frame_grab.cli as cli_mod
+
+    fetched: list[str] = []
+
+    def fake_fetch(video, yt_dlp, language="en"):
+        fetched.append(video)
+        return parse_cues(STUBBED_VTT), language
+
+    monkeypatch.setattr(cli_mod, "fetch_captions", fake_fetch)
+    result = runner.invoke(main, ["vid", "--cue", "mean reversion", "--list-cues"])
+    assert result.exit_code != 0
+    assert "conflicting flags" in result.output
+    assert fetched == [], ("the caption track must not be fetched "
+        "for a rejected combination")
+
+
 def test_millisecond_precision_dedups_rounded_targets(
     runner, fake_yt_dlp, stub_download, tmp_path, monkeypatch
 ):
