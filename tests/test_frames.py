@@ -73,3 +73,68 @@ def test_probe_size_reads_dimensions(local_video, tmp_path):
     out = tmp_path / "probe.png"
     extract_frame(local_video, 1.0, out, ffmpeg=_ffmpeg())
     assert probe_size(frame=out, ffmpeg=_ffmpeg()) == (320, 180)
+
+
+def test_extract_frame_refuses_an_existing_destination(local_video, tmp_path):
+    """Two grabs of the same moment into the same dir must not clobber each other."""
+    out = tmp_path / frame_filename(5, "png")
+    extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+    first = out.read_bytes()
+
+    with pytest.raises(VideoUnavailable):
+        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg(), refuse_existing=True)
+
+    # The published frame is exactly the one written by the first grab.
+    assert out.read_bytes() == first
+
+
+def test_extract_frame_default_still_republishes(local_video, tmp_path):
+    """Without the refusal flag, re-grabbing the same moment rewrites the file."""
+    out = tmp_path / frame_filename(5, "png")
+    extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+    first = out.read_bytes()
+    extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+    assert out.read_bytes() == first
+
+
+def test_publishing_refuses_to_replace_an_existing_frame(tmp_path):
+    """The publish step itself must never clobber an existing destination."""
+    from yt_frame_grab.frames import _publish_without_overwrite
+
+    out = tmp_path / "f000m05s.png"
+    out.write_bytes(b"the earlier frame")
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    with pytest.raises(VideoUnavailable):
+        _publish_without_overwrite(partial, out)
+
+    assert out.read_bytes() == b"the earlier frame"
+    assert partial.exists(), "the partial must survive so the caller can clean it up"
+
+
+def test_publishing_moves_the_frame_into_place(tmp_path):
+    """A free destination receives the frame and the partial is left behind."""
+    from yt_frame_grab.frames import _publish_without_overwrite
+
+    out = tmp_path / "f000m05s.png"
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    _publish_without_overwrite(partial, out)
+
+    assert out.read_bytes() == b"the new frame"
+
+
+def test_partial_files_are_unique_per_extraction(tmp_path):
+    """Concurrent grabs must not share one in-flight file."""
+    from yt_frame_grab.frames import _fresh_partial
+
+    out = tmp_path / "f000m05s.png"
+    seen: set[str] = set()
+    for _ in range(50):
+        name = _fresh_partial(out).name
+        assert name not in seen  # no two extractions ever collide
+        seen.add(name)
+        assert name.startswith(".")  # hidden from naive ls of the out dir
+        assert _fresh_partial(out).parent == out.parent

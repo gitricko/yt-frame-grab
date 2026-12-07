@@ -16,7 +16,13 @@ from .frames import (
     download_video,
     extract_frame,
 )
-from .times import find_cues, format_timestamp, frame_filename, parse_timestamp
+from .times import (
+    find_cues,
+    format_timestamp,
+    frame_filename,
+    millisecond_key,
+    parse_timestamp,
+)
 from .tools import MissingBinary, resolve_binary
 
 __all__: Final = ["main", "grab"]
@@ -116,6 +122,20 @@ def grab(
             "nothing to do: pass at least one --at TIME, a --cue TEXT, or --list-cues"
         )
 
+    # --at and the caption modes conflict: --list-cues only lists and never
+    # extracts, and --cue resolves its own targets from the track. Rejecting
+    # the combination before any download is the explicit handling.
+    if at_values and list_cues:
+        raise click.ClickException(
+            "conflicting flags: --list-cues prints the caption index and never "
+            "extracts frames; drop --at or drop --list-cues"
+        )
+    if at_values and cue:
+        raise click.ClickException(
+            "conflicting flags: --cue resolves its own timestamps from the "
+            f"captions ({cue!r}); drop --at or drop --cue"
+        )
+
     try:
         yt_dlp = resolve_binary("yt-dlp")
     except MissingBinary as exc:
@@ -126,8 +146,10 @@ def grab(
     ffmpeg = "" if list_cues else _require_ffmpeg()
 
     # A cue search (or --list-cues) needs the caption track, so fetch it first.
+    # Conflicts between --at and the caption modes are rejected above, so no
+    # caption request can be silently disabled by --at.
     need_captions = bool(cue) or list_cues
-    if need_captions and not at_values:
+    if need_captions:
         try:
             cues, used_lang = fetch_captions(video, yt_dlp, lang)
         except CaptionsUnavailable as exc:
@@ -203,13 +225,19 @@ def _deduplicate(seconds: list[float]) -> tuple[list[float], list[float]]:
 
     ``--at 90 --at 1:30`` names the same instant twice. Grabbing it twice would
     silently rewrite one file, so the repeat is surfaced instead of hidden.
+
+    Comparison happens at millisecond precision - the finest resolution a frame
+    filename can distinguish - so ``--at 1.0001,1.0002`` (which would both
+    write f000m01s.png) is reported as a repeat rather than two targets that
+    collide.
     """
-    seen: set[float] = set()
+    seen: set[int] = set()
     unique: list[float] = []
     repeated: list[float] = []
     for stamp in seconds:
-        (repeated if stamp in seen else unique).append(stamp)
-        seen.add(stamp)
+        key = millisecond_key(stamp)
+        (repeated if key in seen else unique).append(stamp)
+        seen.add(key)
     return unique, repeated
 
 
@@ -240,7 +268,12 @@ def _grab_all(
     out_dir: Path,
     image_format: str,
 ) -> None:
-    """Download the video once, then extract every requested frame from it."""
+    """Download the video once, then extract every requested frame from it.
+
+    Every extraction refuses an existing destination file, which keeps the
+    no-silent-overwrite promise even when two different videos grab the same
+    moment into the same directory.
+    """
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory(prefix="yt-frame-grab-") as scratch:
@@ -259,7 +292,9 @@ def _grab_all(
             name = frame_filename(stamp, image_format)
             out_path = out_dir / name
             try:
-                frame = extract_frame(video_path, stamp, out_path, ffmpeg)
+                frame = extract_frame(
+                    video_path, stamp, out_path, ffmpeg, refuse_existing=True
+                )
             except VideoUnavailable as exc:
                 raise click.ClickException(str(exc)) from exc
             key = (frame.width, frame.height)

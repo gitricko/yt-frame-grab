@@ -33,10 +33,16 @@ def fetch_captions(
 ) -> tuple[list[Cue], str]:
     """Download the caption track for ``video`` and return its parsed cues.
 
-    Returns ``(cues, language)`` where ``language`` is the track actually used
-    (``en`` or ``en-orig``), so callers can report it. Raises
-    :class:`LadderExhausted` when every client in the ladder is refused, and
-    :class:`CaptionsUnavailable` when the video simply has no caption track.
+    The requested ``language`` drives both the yt-dlp subtitle request
+    (``--sub-langs "<lang>.*,<lang>"``: auto-generated variants first, then the
+    manually-authored exact-language track) and which track file is picked
+    from what came back, so ``--lang es`` actually requests Spanish instead of
+    silently falling back to English.
+
+    Returns ``(cues, language)`` where the second value is the track actually
+    used, so callers can report it. Raises :class:`LadderExhausted` when every
+    client in the ladder is refused, and :class:`CaptionsUnavailable` when the
+    video simply has no caption track in that language.
     """
     base = [
         yt_dlp,
@@ -47,7 +53,7 @@ def fetch_captions(
         "--write-subs",
         "--write-auto-subs",
         "--sub-langs",
-        "en.*,en",
+        f"{language}.*,{language}",
         "--sub-format",
         "vtt",
     ]
@@ -59,10 +65,10 @@ def fetch_captions(
             returncode, stdout, stderr = run_ladder_rung(
                 [*base, "-o", out_template], client, video
             )
-            vtt = _find_vtt(Path(tmp))
+            vtt = _find_vtt(Path(tmp), language)
             if vtt is not None:
                 text = vtt.read_text(encoding="utf-8", errors="replace")
-                return parse_cues(text), _language_from_name(vtt.name)
+                return parse_cues(text), _language_from_name(vtt.name, language)
 
             last_error = stderr + stdout
             if looks_blocked(last_error) or returncode != 0:
@@ -70,29 +76,43 @@ def fetch_captions(
             # Ran cleanly but wrote no subtitles: the video has none.
             raise CaptionsUnavailable(
                 f"no {language!r} caption track was found for {video}. "
-                "Try --list-cues with a different --lang, or check the "
-                "video has captions."
+                "Try a different --lang, or check the video has captions."
             )
 
     raise LadderExhausted(short_detail(last_error))
 
 
-def _find_vtt(directory: Path) -> Path | None:
-    """Pick the best caption file a ladder rung produced, if any."""
+def _find_vtt(directory: Path, language: str) -> Path | None:
+    """Pick the best caption file a ladder rung produced, if any.
+
+    Only tracks in the requested language are eligible, so ``--lang es`` can
+    never come back with an English track. Within the requested language the
+    manually-authored original (``sub.<lang>-orig.vtt``) wins over the
+    auto-generated one (``sub.<lang>.vtt``), and regional variants of the
+    language (``es-419`` for ``es``) are accepted as a last resort.
+    """
     candidates = sorted(directory.glob("*.vtt"))
     if not candidates:
         return None
-    # Prefer the human-authored track over the auto-generated one.
-    for preferred in ("en", "en-US"):
-        for path in candidates:
-            if path.name.endswith(f".{preferred}.vtt"):
+
+    def _matches(path: Path) -> bool:
+        track = _language_from_name(path.name)
+        return track == language or track.startswith(f"{language}-")
+
+    matching = [path for path in candidates if _matches(path)]
+    if not matching:
+        return None
+    for preferred in (f"{language}-orig", language):
+        for path in matching:
+            if _language_from_name(path.name) == preferred:
                 return path
-    return candidates[0]
+    return matching[0]
 
 
-def _language_from_name(name: str) -> str:
-    parts = name.split(".")
+def _language_from_name(name: str, default: str = "en") -> str:
+    """The language part of a caption filename (``sub.es-orig.vtt`` -> ``es-orig``)."""
+    parts = Path(name).name.split(".")
     # sub.en.vtt / sub.en-orig.vtt -> the stem before the extension
     if len(parts) >= 3:
         return parts[-2]
-    return "en"
+    return default

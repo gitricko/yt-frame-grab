@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from yt_frame_grab import parse_cues
 from yt_frame_grab.cli import main
 
 STUBBED_VTT = """\
@@ -150,6 +152,191 @@ def test_duplicate_moments_are_reported_not_hidden(
     assert result.exit_code == 0, result.output
     assert "already requested" in result.output
     assert len(list(tmp_path.glob("*.png"))) == 1
+
+
+def test_cli_refuses_to_overwrite_existing_frames(
+    runner, fake_yt_dlp, stub_download, tmp_path
+):
+    """A second run into the same --out dir must not silently replace earlier frames."""
+    first = runner.invoke(main, ["vid", "--at", "30", "--out", str(tmp_path)])
+    assert first.exit_code == 0, first.output
+    target = tmp_path / "f000m30s.png"
+    assert target.exists()
+    kept = target.read_bytes()
+
+    second = runner.invoke(main, ["vid", "--at", "30", "--out", str(tmp_path)])
+    assert second.exit_code != 0
+    assert "already exists" in second.output
+    assert target.read_bytes() == kept  # the first frame survived untouched
+
+
+def test_captions_are_requested_in_the_chosen_language(
+    runner, fake_yt_dlp, monkeypatch, tmp_path
+):
+    """--lang must drive the subtitle request, not be silently overridden to en.
+
+    We stub the ladder runner, capture the argument vector it is given, and
+    prove that a Spanish --lang produces a Spanish subtitle request and a
+    Spanish track pick - never the hard-coded "en.*,en".
+    """
+    import yt_frame_grab.captions as captions_mod
+    import yt_frame_grab.cli as cli_mod
+
+    captured: list[list[str]] = []
+
+    def fake_run_ladder_rung(base, client, video):
+        args = [*base, client, video]
+        captured.append(args)
+        # Mimic yt-dlp writing the requested-language track into -o's dir.
+        out_dir = Path(base[base.index("-o") + 1]).parent
+        lang = args[args.index("--sub-langs") + 1]
+        stem = lang.replace(".", ".").split(",")[0].split(".")[0]
+        (out_dir / f"sub.{stem}.vtt").write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nPues aquí está\n"
+        )
+        return 0, "", ""
+
+    monkeypatch.setattr(captions_mod, "run_ladder_rung", fake_run_ladder_rung)
+    monkeypatch.setattr(cli_mod, "download_video", lambda *a, **k: None)
+
+    result = runner.invoke(main, ["vid", "--list-cues", "--lang", "es"])
+    assert result.exit_code == 0, result.output
+    assert "Pues aquí está" in result.output
+
+    # Every ladder rung that ran must have requested the Spanish track and
+    # never leaked the hard-coded English request.
+    assert captured, "the caption ladder was never run"
+    for args in captured:
+        assert "en.*,en" not in args, "English subtitle request leaked through"
+        assert "es.*,es" in args, "the --lang es request was not honoured"
+
+
+def test_english_track_is_not_used_for_another_language(
+    runner, fake_yt_dlp, monkeypatch
+):
+    """--lang es must not silently fall back to an English track."""
+    import yt_frame_grab.captions as captions_mod
+
+    def fake_run_ladder_rung(base, client, video):
+        out_dir = Path(base[base.index("-o") + 1]).parent
+        (out_dir / "sub.en.vtt").write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nEnglish text\n"
+        )
+        return 0, "", ""
+
+    monkeypatch.setattr(captions_mod, "run_ladder_rung", fake_run_ladder_rung)
+    result = runner.invoke(main, ["vid", "--list-cues", "--lang", "es"])
+    assert result.exit_code != 0
+    assert "no 'es' caption track" in result.output
+    assert "English text" not in result.output
+
+
+def test_regional_variant_of_the_requested_language_is_used(
+    runner, fake_yt_dlp, monkeypatch
+):
+    """A regional track (``es-419``) still satisfies ``--lang es``."""
+    import yt_frame_grab.captions as captions_mod
+
+    def fake_run_ladder_rung(base, client, video):
+        out_dir = Path(base[base.index("-o") + 1]).parent
+        (out_dir / "sub.es-419.vtt").write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nPues aquí está\n"
+        )
+        return 0, "", ""
+
+    monkeypatch.setattr(captions_mod, "run_ladder_rung", fake_run_ladder_rung)
+    result = runner.invoke(main, ["vid", "--list-cues", "--lang", "es"])
+    assert result.exit_code == 0, result.output
+    assert "Pues aquí está" in result.output
+
+
+def test_default_language_still_requests_english(runner, fake_yt_dlp, monkeypatch):
+    """Without --lang, the request stays English exactly as before."""
+    import yt_frame_grab.captions as captions_mod
+
+    captured: list[list[str]] = []
+
+    def fake_run_ladder_rung(base, client, video):
+        args = [*base, client, video]
+        captured.append(args)
+        out_dir = Path(base[base.index("-o") + 1]).parent
+        (out_dir / "sub.en.vtt").write_text(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello\n"
+        )
+        return 0, "", ""
+
+    monkeypatch.setattr(captions_mod, "run_ladder_rung", fake_run_ladder_rung)
+    result = runner.invoke(main, ["vid", "--list-cues"])
+    assert result.exit_code == 0, result.output
+    assert captured and "en.*,en" in captured[0]
+
+
+def test_conflicting_at_and_list_cues_are_rejected(runner, fake_yt_dlp, monkeypatch):
+    """--at together with --list-cues must fail before anything is downloaded."""
+    import yt_frame_grab.cli as cli_mod
+
+    downloaded: list[str] = []
+
+    def fake_download(video, yt_dlp, dest):
+        downloaded.append(video)
+
+    monkeypatch.setattr(cli_mod, "download_video", fake_download)
+    result = runner.invoke(main, ["vid", "--at", "90", "--list-cues"])
+    assert result.exit_code != 0
+    assert "conflicting flags" in result.output
+    assert downloaded == [], "nothing may be downloaded for a rejected combination"
+
+
+def test_conflicting_at_and_cue_are_rejected(runner, fake_yt_dlp, monkeypatch):
+    """--at together with --cue must fail before anything is downloaded."""
+    import yt_frame_grab.cli as cli_mod
+
+    downloaded: list[str] = []
+    fetched: list[str] = []
+
+    def fake_download(video, yt_dlp, dest):
+        downloaded.append(video)
+
+    def fake_fetch(video, yt_dlp, language="en"):
+        fetched.append(video)
+        return [], language
+
+    monkeypatch.setattr(cli_mod, "download_video", fake_download)
+    monkeypatch.setattr(cli_mod, "fetch_captions", fake_fetch)
+    result = runner.invoke(main, ["vid", "--at", "90", "--cue", "the"])
+    assert result.exit_code != 0
+    assert "conflicting flags" in result.output
+    assert downloaded == []
+    assert fetched == [], "the cue search must not run when --at is present"
+
+
+def test_millisecond_precision_dedups_rounded_targets(
+    runner, fake_yt_dlp, stub_download, tmp_path, monkeypatch
+):
+    """Targets that round to the same millisecond must be reported as repeats."""
+    result = runner.invoke(
+        main, ["vid", "--at", "1.0001,1.0002", "--out", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "already requested" in result.output
+    # Two targets round to the same millisecond, so only one frame exists.
+    assert len(list(tmp_path.glob("f000m01s*.png"))) == 1
+
+
+def test_list_cues_passes_the_language_through(runner, fake_yt_dlp, monkeypatch):
+    """The --lang value must reach fetch_captions."""
+    import yt_frame_grab.cli as cli_mod
+
+    seen: list[str] = []
+
+    def fake_fetch(video, yt_dlp, language="en"):
+        seen.append(language)
+        return parse_cues(STUBBED_VTT), language
+
+    monkeypatch.setattr(cli_mod, "fetch_captions", fake_fetch)
+    result = runner.invoke(main, ["vid", "--list-cues", "--lang", "fr"])
+    assert result.exit_code == 0, result.output
+    assert seen == ["fr"]
 
 
 def test_at_rejects_a_nonsense_timestamp(runner, fake_yt_dlp, stub_download):

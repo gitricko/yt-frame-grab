@@ -9,6 +9,7 @@ from .times import (
     find_cues,
     format_timestamp,
     frame_filename,
+    millisecond_key,
     parse_cues,
     parse_timestamp,
 )
@@ -18,6 +19,7 @@ __all__: Final = [
     "find_cues",
     "format_timestamp",
     "frame_filename",
+    "millisecond_key",
     "parse_cues",
     "parse_timestamp",
 ]

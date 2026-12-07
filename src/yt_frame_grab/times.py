@@ -7,6 +7,7 @@ rest of the package never has to care about ``H:MM:SS`` vs ``MM:SS`` vs
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -17,6 +18,7 @@ __all__: Final = [
     "parse_timestamp",
     "format_timestamp",
     "frame_filename",
+    "millisecond_key",
     "parse_cues",
     "find_cues",
 ]
@@ -96,6 +98,22 @@ def format_timestamp(seconds: float) -> str:
     return f"{secs}"
 
 
+def millisecond_key(seconds: float) -> int:
+    """Whole-millisecond version of ``seconds`` - the filename's precision.
+
+    :func:`frame_filename` rounds to milliseconds, so two timestamps sharing a
+    key write the same file.
+
+    Two timestamps with the same key write the same frame file, so repeat
+    detection must compare keys rather than the raw seconds.
+    """
+    if seconds < 0:
+        raise ValueError("cannot key a negative timestamp")
+    # Decimal() avoids the float representation error (1.999 * 1000 == 1998.999...)
+    # that would otherwise misround the spill into the next second.
+    return int(Decimal(str(seconds)).scaleb(3).to_integral_value(ROUND_HALF_UP))
+
+
 def frame_filename(seconds: float, extension: str) -> str:
     """Build a timestamp-encoded, sortable frame filename.
 
@@ -110,11 +128,7 @@ def frame_filename(seconds: float, extension: str) -> str:
 
     ext = extension.lower().lstrip(".")
 
-    # Round to whole milliseconds first, so a spill (0.999s -> 1000ms) rolls
-    # into the next second instead of emitting an impossible "f1s1000".
-    # Decimal() avoids the float representation error (1.999 * 1000 == 1998.999...)
-    # that would otherwise round 1.999s down to f001m01s999.png.
-    total_millis = int(Decimal(str(seconds)).scaleb(3).to_integral_value(ROUND_HALF_UP))
+    total_millis = millisecond_key(seconds)
     whole, millis = divmod(total_millis, 1000)
     minutes, secs = divmod(whole, 60)
     # The millisecond field is only appended when non-zero, keeping the common
@@ -187,12 +201,50 @@ def _parse_vtt_clock(stamp: str) -> float:
 def _clean_cue_text(line: str) -> str:
     """Strip VTT inline tags and their timestamps from a caption line.
 
-    A tag that ends mid-word (``Hell<c>o</c>``) must not glue the halves
-    together, so each tag is replaced by a space and then collapsed - the
-    resulting text stays searchable as ordinary words.
+    Tags are stripped first, then character references are decoded, in that
+    order: decoding ``&lt;`` into a real ``<`` before stripping would leave
+    it looking like an inline tag. A tag that ends mid-word (``Hell<c>o</c>``)
+    must not glue the halves together, so each tag becomes a space and is
+    then collapsed - the resulting text stays searchable as ordinary words.
     """
     text = re.sub(r"<[^>]*>", " ", line)
+    text = _decode_vtt_entities(text)
     return " ".join(text.split())
+
+
+# Character references in VTT cue text follow the HTML5 named-reference set
+# plus numeric references. ``html.unescape`` knows the named set already; the
+# regex below keeps unknown or malformed references exactly as written, which
+# plain ``html.unescape`` would not guarantee.
+_ENTITY = re.compile(r"&([A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);")
+
+
+def _decode_vtt_entities(text: str) -> str:
+    """Decode VTT character references in a single pass.
+
+    One pass matters: ``&#38;`` is the escaped form of the characters
+    ``&`` ``#`` ``3`` ``8`` ``;`` - decoding entities twice (or named first,
+    then numeric) would turn it into a bare ``&`` and lose the reference.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        entity = match.group(1)
+        if entity.startswith("#"):
+            digits = entity[1:]
+            if digits.startswith(("x", "X")):
+                codepoint = int(digits[1:], 16)
+            else:
+                codepoint = int(digits, 10)
+            if 0 < codepoint <= 0x10FFFF:
+                return chr(codepoint)
+            return match.group(0)
+        decoded = html.unescape(match.group(0))
+        # ``html.unescape`` leaves unknown references alone, but it also
+        # resolves references without the trailing semicolon; only the
+        # well-formed ``&name;`` form is a VTT character reference.
+        return decoded if decoded != match.group(0) else match.group(0)
+
+    return _ENTITY.sub(_replace, text)
 
 
 def find_cues(cues: list[Cue], needle: str) -> list[Cue]:

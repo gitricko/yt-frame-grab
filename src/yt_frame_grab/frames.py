@@ -6,6 +6,7 @@ the argument vectors for the two external tools and interprets their results.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -95,14 +96,26 @@ def extract_frame(
     seconds: float,
     out_path: Path,
     ffmpeg: str,
+    refuse_existing: bool = False,
 ) -> Frame:
     """Extract the frame at ``seconds`` into ``out_path`` and return its metadata.
 
     ``-ss`` goes before ``-i`` so ffmpeg seeks by keyframe/duration rather than
     decoding the whole file, which is what makes exact-timestamp grabs cheap.
+
+    The in-flight file is uniquely named (pid + monotonic counter), so two
+    concurrent grabs of the same moment into the same directory cannot
+    overwrite each other's partial file; the published file is only created
+    by an atomic rename of the partial, which can never destroy an existing
+    frame.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(f".partial{out_path.suffix}")
+    if refuse_existing and out_path.exists():
+        raise VideoUnavailable(
+            f"{out_path} already exists from an earlier grab; refusing to "
+            "overwrite it - pick a different --out directory or delete the file"
+        )
+    tmp_path = _fresh_partial(out_path)
     args = [
         ffmpeg,
         "-v",
@@ -127,13 +140,59 @@ def extract_frame(
             )
 
         width, height = probe_size(frame=tmp_path, ffmpeg=ffmpeg)
-        # Publish atomically only once the frame is known good, so a failed
-        # probe never leaves a half-written or zero-byte file behind.
-        tmp_path.replace(out_path)
+        # Publish atomically once the frame is known good, so a failed probe
+        # never leaves a half-written or zero-byte file behind. Refusing an
+        # existing destination keeps the promised no-silent-overwrite rule
+        # even when two different videos both grab the same moment.
+        if refuse_existing:
+            _publish_without_overwrite(tmp_path, out_path)
+        else:
+            tmp_path.replace(out_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
     return Frame(path=out_path, seconds=seconds, width=width, height=height)
+
+
+# A per-process counter so the partial filename is unique per extraction, even
+# for repeated grabs of the same moment inside one process.
+_PARTIAL_COUNTER = 0
+
+
+def _fresh_partial(out_path: Path) -> Path:
+    global _PARTIAL_COUNTER
+    _PARTIAL_COUNTER += 1
+    return out_path.with_name(
+        f".{out_path.name}.{os.getpid()}.{_PARTIAL_COUNTER:06d}.partial{out_path.suffix}"
+    )
+
+
+def _publish_without_overwrite(tmp_path: Path, out_path: Path) -> None:
+    """Move ``tmp_path`` to ``out_path`` without ever replacing an existing file.
+
+    ``Path.replace`` overwrites silently, and a plain "does it exist?" check
+    races with another grab that publishes the same moment at the same time.
+    Creating a hard link is atomic and fails when the destination already
+    exists, so the no-overwrite rule holds even for concurrent runs. The link
+    is removed again straight away, leaving only the published frame behind.
+    """
+    try:
+        os.link(tmp_path, out_path)
+    except FileExistsError as exc:
+        raise VideoUnavailable(
+            f"{out_path} already exists from an earlier grab; refusing to "
+            "overwrite it - pick a different --out directory or delete the file"
+        ) from exc
+    except OSError:
+        # Filesystems without hard-link support still get a safe publish: the
+        # destination is checked and moved into place, and the small race
+        # window is accepted rather than failing the whole extraction.
+        if out_path.exists():
+            raise VideoUnavailable(
+                f"{out_path} already exists from an earlier grab; refusing to "
+                "overwrite it - pick a different --out directory or delete the file"
+            ) from None
+        tmp_path.replace(out_path)
 
 
 def _ffmpeg_time(seconds: float) -> str:

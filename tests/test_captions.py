@@ -83,3 +83,55 @@ def test_find_cues_reports_every_match():
     assert [c.start for c in find_cues(cues, "this video")] == [0.0, 1.67]
     assert find_cues(cues, "zzzz") == []
     assert find_cues(cues, "   ") == []
+
+
+def _cue_of(body: str):
+    """The text a one-line cue parses to, or None if it produced no cue."""
+    cues = parse_cues(
+        "WEBVTT\n\n00:00:01.000 --> 00:00:04.000 align:start position:0%\n"
+        + body
+        + "\n"
+    )
+    return cues[0].text if cues else None
+
+
+def test_escaped_caption_text_is_decoded_for_searching():
+    """"Tom & Jerry" is what the viewer reads, so it must be matchable.
+
+    Fails before the fix: the escape survives into the cue text, so searching
+    the plain phrase finds nothing and listing prints the escape.
+    """
+    assert _cue_of("Tom & Jerry is the whole game") == "Tom & Jerry is the whole game"
+
+    matches = find_cues(
+        parse_cues(SAMPLE_VTT.replace("game", "game & more")), "game & more"
+    )
+    assert len(matches) == 1
+
+    # Tag stripping happens first, so decoding cannot manufacture an inline tag.
+    assert _cue_of("caf&eacute; & tea") == "caf\u00e9 & tea"
+    assert _cue_of("say " + chr(34) + "hi" + chr(34)) == 'say "hi"'
+
+
+def test_numeric_character_references_are_decoded_in_one_pass():
+    # Decimal and hexadecimal references resolve to the same code point.
+    assert _cue_of("&#38;") == "&"
+    assert _cue_of("&#x26;") == "&"
+    assert _cue_of("&#X26;") == "&"
+    assert _cue_of("see &#x26; here") == "see & here"
+    assert _cue_of("&#128512;") == "\U0001f600"
+    assert _cue_of("&#x1F600;") == "\U0001f600"
+    # Unknown and out-of-range references are left exactly as written.
+    assert _cue_of("&unknownref;") == "&unknownref;"
+    assert _cue_of("&#99999999;") == "&#99999999;"
+    assert _cue_of("&#xZZ;") == "&#xZZ;"
+    # A cue carrying another reference's literal text decodes only the outer
+    # one, never twice, so the escape the uploader wrote stays readable.
+    assert _cue_of("&amp;#38;") == "&#38;"
+
+
+def test_decoding_never_creates_an_inline_tag():
+    # ``<`` and ``>`` only appear after tags are stripped, so decoded angle
+    # brackets stay in the searchable text instead of being removed with them.
+    assert _cue_of("a < b") == "a < b"
+    assert _cue_of("6 < 7") == "6 < 7"
