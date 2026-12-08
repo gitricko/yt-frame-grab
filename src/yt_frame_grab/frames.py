@@ -114,17 +114,10 @@ def extract_frame(
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.exists():
-        if out_path.stat().st_size == 0:
-            # A zero-byte file is not a frame: it can only be the leftover of
-            # an interrupted publish on a filesystem without hard-link
-            # support. Removing it lets the grab be retried; a real frame is
-            # never empty, so nothing is lost.
-            out_path.unlink()
-        else:
-            raise VideoUnavailable(
-                f"{out_path} already exists from an earlier grab; refusing to "
-                "overwrite it - pick a different --out directory or delete the file"
-            )
+        raise VideoUnavailable(
+            f"{out_path} already exists from an earlier grab; refusing to "
+            "overwrite it - pick a different --out directory or delete the file"
+        )
     tmp_path = _fresh_partial(out_path)
     args = [
         ffmpeg,
@@ -199,29 +192,45 @@ def _publish_without_overwrite(tmp_path: Path, out_path: Path) -> None:
 
 
 def _publish_by_exclusive_create(tmp_path: Path, out_path: Path) -> None:
-    """Publish ``tmp_path`` onto ``out_path`` using an exclusive create.
+    """Publish ``tmp_path`` onto ``out_path`` when hard links are unavailable.
 
-    Used when the filesystem cannot create hard links. The destination is
-    reserved with ``O_CREAT | O_EXCL``, which fails outright if the file is
-    already there - so a collision can never destroy an existing frame.
+    The destination is reserved with ``O_CREAT | O_EXCL``, which fails
+    outright if the file is already there - so a collision can never destroy
+    an existing frame, and a concurrent writer's file is never touched.
 
-    The frame's bytes are written into that reservation rather than renaming
-    a placeholder into place, so an interrupted publish never leaves an empty
-    file at the final path: a failed write removes the destination again.
+    The frame's bytes are then written into that reservation. Should the write
+    fail, the reservation is removed again - but only if the path still
+    refers to the very file this call created, so a failure here can never
+    delete another writer's frame.
     """
     try:
         fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError as exc:
         raise _already_exists(out_path) from exc
+
     try:
+        owned = os.fstat(fd)
         with open(tmp_path, "rb") as source, os.fdopen(fd, "wb") as dest:
             shutil.copyfileobj(source, dest)
             dest.flush()
             os.fsync(dest.fileno())
     except BaseException:
-        # The publish did not finish: leave no half-written frame behind.
-        out_path.unlink(missing_ok=True)
+        # The publish did not finish. Remove the reservation, but only if it
+        # is still the file this call created - another writer may have taken
+        # the name over in the meantime, and its frame must not be deleted.
+        _unlink_if_ours(out_path, owned)
         raise
+
+
+def _unlink_if_ours(path: Path, owned: os.stat_result) -> None:
+    """Remove ``path`` only if it is still the file described by ``owned``."""
+    try:
+        current = path.stat()
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) != (owned.st_dev, owned.st_ino):
+        return
+    path.unlink(missing_ok=True)
 
 
 def _already_exists(out_path: Path) -> VideoUnavailable:

@@ -231,17 +231,21 @@ def test_an_interrupted_publish_leaves_no_empty_frame(tmp_path, monkeypatch):
     assert not out.exists(), "an interrupted publish must leave no frame behind"
 
 
-def test_an_empty_leftover_frame_does_not_block_the_next_grab(local_video, tmp_path):
-    """A zero-byte leftover is not a frame: the retry must succeed."""
+def test_a_zero_byte_leftover_blocks_the_next_grab(local_video, tmp_path):
+    """A zero-byte leftover is not a frame, but we refuse to touch it.
+
+    Conservative behaviour: the user must delete it manually. This is safer
+    than a heuristic that might delete a concurrent writer's live frame.
+    """
     out = tmp_path / frame_filename(5, "png")
     out.write_bytes(b"")
     assert out.exists()
 
-    frame = extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+    with pytest.raises(VideoUnavailable) as excinfo:
+        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
 
-    assert frame.path == out
-    assert out.stat().st_size > 0
-    assert _is_png(out)
+    assert "already exists" in str(excinfo.value)
+    assert out.read_bytes() == b""  # leftover untouched
 
 
 def test_a_real_frame_still_blocks_the_next_grab(local_video, tmp_path):
