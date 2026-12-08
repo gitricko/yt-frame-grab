@@ -206,6 +206,56 @@ def test_publishing_without_hard_links_moves_the_frame_into_place(
     assert out.read_bytes() == b"the new frame"
 
 
+def test_an_interrupted_publish_leaves_no_empty_frame(tmp_path, monkeypatch):
+    """A failed write must not leave a zero-byte frame at the final path."""
+    import yt_frame_grab.frames as frames_mod
+
+    def no_links(src, dst):
+        raise OSError("hard links are not supported on this filesystem")
+
+    monkeypatch.setattr(frames_mod.os, "link", no_links)
+
+    out = tmp_path / "f000m05s.png"
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    def exploding_copy(source, dest):
+        dest.write(b"half a frame")
+        raise OSError("the disk went away mid-write")
+
+    monkeypatch.setattr(frames_mod.shutil, "copyfileobj", exploding_copy)
+
+    with pytest.raises(OSError):
+        frames_mod._publish_without_overwrite(partial, out)
+
+    assert not out.exists(), "an interrupted publish must leave no frame behind"
+
+
+def test_an_empty_leftover_frame_does_not_block_the_next_grab(local_video, tmp_path):
+    """A zero-byte leftover is not a frame: the retry must succeed."""
+    out = tmp_path / frame_filename(5, "png")
+    out.write_bytes(b"")
+    assert out.exists()
+
+    frame = extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+
+    assert frame.path == out
+    assert out.stat().st_size > 0
+    assert _is_png(out)
+
+
+def test_a_real_frame_still_blocks_the_next_grab(local_video, tmp_path):
+    """A genuine frame is never treated as a leftover and never replaced."""
+    out = tmp_path / frame_filename(5, "png")
+    extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+    first = out.read_bytes()
+
+    with pytest.raises(VideoUnavailable):
+        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+
+    assert out.read_bytes() == first
+
+
 def test_publishing_refuses_to_replace_an_existing_frame(tmp_path):
     """The publish step itself must never clobber an existing destination."""
     from yt_frame_grab.frames import _publish_without_overwrite

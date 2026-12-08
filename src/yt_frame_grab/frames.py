@@ -7,6 +7,7 @@ the argument vectors for the two external tools and interprets their results.
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -113,10 +114,17 @@ def extract_frame(
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.exists():
-        raise VideoUnavailable(
-            f"{out_path} already exists from an earlier grab; refusing to "
-            "overwrite it - pick a different --out directory or delete the file"
-        )
+        if out_path.stat().st_size == 0:
+            # A zero-byte file is not a frame: it can only be the leftover of
+            # an interrupted publish on a filesystem without hard-link
+            # support. Removing it lets the grab be retried; a real frame is
+            # never empty, so nothing is lost.
+            out_path.unlink()
+        else:
+            raise VideoUnavailable(
+                f"{out_path} already exists from an earlier grab; refusing to "
+                "overwrite it - pick a different --out directory or delete the file"
+            )
     tmp_path = _fresh_partial(out_path)
     args = [
         ffmpeg,
@@ -178,9 +186,9 @@ def _publish_without_overwrite(tmp_path: Path, out_path: Path) -> None:
 
     Filesystems without hard-link support take the fallback below, which
     reserves the destination with an exclusive create (``O_CREAT | O_EXCL``)
-    before moving the frame into it. The exclusive create is what makes the
-    collision impossible rather than merely unlikely: if the destination
-    exists, the create fails and nothing is touched.
+    and writes the frame into that reservation. The exclusive create is what
+    makes the collision impossible rather than merely unlikely: if the
+    destination exists, the create fails and nothing is touched.
     """
     try:
         os.link(tmp_path, out_path)
@@ -195,20 +203,23 @@ def _publish_by_exclusive_create(tmp_path: Path, out_path: Path) -> None:
 
     Used when the filesystem cannot create hard links. The destination is
     reserved with ``O_CREAT | O_EXCL``, which fails outright if the file is
-    already there - so a collision can never destroy an existing frame. The
-    reservation is then replaced by the finished frame with a rename, which
-    keeps the published content atomic.
+    already there - so a collision can never destroy an existing frame.
+
+    The frame's bytes are written into that reservation rather than renaming
+    a placeholder into place, so an interrupted publish never leaves an empty
+    file at the final path: a failed write removes the destination again.
     """
     try:
         fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError as exc:
         raise _already_exists(out_path) from exc
-    os.close(fd)
     try:
-        # Replace only the placeholder this function just reserved; no other
-        # file can own that name, because the exclusive create succeeded.
-        tmp_path.replace(out_path)
-    except OSError:
+        with open(tmp_path, "rb") as source, os.fdopen(fd, "wb") as dest:
+            shutil.copyfileobj(source, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
+    except BaseException:
+        # The publish did not finish: leave no half-written frame behind.
         out_path.unlink(missing_ok=True)
         raise
 
