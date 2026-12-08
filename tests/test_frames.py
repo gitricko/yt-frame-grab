@@ -82,19 +82,128 @@ def test_extract_frame_refuses_an_existing_destination(local_video, tmp_path):
     first = out.read_bytes()
 
     with pytest.raises(VideoUnavailable):
-        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg(), refuse_existing=True)
+        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
 
     # The published frame is exactly the one written by the first grab.
     assert out.read_bytes() == first
 
 
-def test_extract_frame_default_still_republishes(local_video, tmp_path):
-    """Without the refusal flag, re-grabbing the same moment rewrites the file."""
+def test_extract_frame_never_overwrites_by_default(local_video, tmp_path):
+    """The safe behaviour is the default: no flag can turn no-overwrite off."""
     out = tmp_path / frame_filename(5, "png")
     extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
     first = out.read_bytes()
-    extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+
+    with pytest.raises(VideoUnavailable):
+        extract_frame(local_video, 5.0, out, ffmpeg=_ffmpeg())
+
     assert out.read_bytes() == first
+
+
+def test_two_videos_at_the_same_moment_keep_the_first_frame(
+    local_video, tmp_path
+):
+    """Two videos grabbed at --at 90 into one directory must not clobber.
+
+    This is the exact hazard the review described: the second grab refuses and
+    the first frame's bytes survive untouched.
+    """
+    first_video = tmp_path / "first.mp4"
+    second_video = tmp_path / "second.mp4"
+    for target in (first_video, second_video):
+        target.write_bytes(local_video.read_bytes())
+
+    out = tmp_path / frame_filename(90, "png")
+    extract_frame(first_video, 90.0, out, ffmpeg=_ffmpeg())
+    first = out.read_bytes()
+
+    with pytest.raises(VideoUnavailable) as excinfo:
+        extract_frame(second_video, 90.0, out, ffmpeg=_ffmpeg())
+
+    assert "already exists" in str(excinfo.value)
+    assert out.read_bytes() == first
+
+
+def test_publishing_without_hard_links_still_refuses_to_overwrite(
+    tmp_path, monkeypatch
+):
+    """The no-hard-link fallback must refuse to overwrite, not just check first."""
+    import yt_frame_grab.frames as frames_mod
+
+    def no_links(src, dst):
+        raise OSError("hard links are not supported on this filesystem")
+
+    monkeypatch.setattr(frames_mod.os, "link", no_links)
+
+    out = tmp_path / "f000m05s.png"
+    out.write_bytes(b"the earlier frame")
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    with pytest.raises(VideoUnavailable) as excinfo:
+        frames_mod._publish_without_overwrite(partial, out)
+
+    assert "already exists" in str(excinfo.value)
+    assert out.read_bytes() == b"the earlier frame"
+
+
+def test_publishing_without_hard_links_survives_a_race(
+    tmp_path, monkeypatch
+):
+    """The fallback must not depend on a "does it exist?" check.
+
+    The destination is made to appear *after* the existence check would have
+    run - exactly the window a check-then-move publish loses. An exclusive
+    create still refuses, so the earlier frame survives.
+    """
+    import yt_frame_grab.frames as frames_mod
+
+    def no_links(src, dst):
+        raise OSError("hard links are not supported on this filesystem")
+
+    monkeypatch.setattr(frames_mod.os, "link", no_links)
+
+    out = tmp_path / "f000m05s.png"
+    out.write_bytes(b"the earlier frame")
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    real_exists = Path.exists
+
+    def exists_as_if_absent(self):
+        # The destination exists on disk, but a naive existence check is told
+        # it does not - the collision a check-then-move publish would lose.
+        if self == out:
+            return False
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", exists_as_if_absent)
+
+    with pytest.raises(VideoUnavailable) as excinfo:
+        frames_mod._publish_without_overwrite(partial, out)
+
+    assert "already exists" in str(excinfo.value)
+    assert out.read_bytes() == b"the earlier frame"
+
+
+def test_publishing_without_hard_links_moves_the_frame_into_place(
+    tmp_path, monkeypatch
+):
+    """The fallback still publishes a frame when the destination is free."""
+    import yt_frame_grab.frames as frames_mod
+
+    def no_links(src, dst):
+        raise OSError("hard links are not supported on this filesystem")
+
+    monkeypatch.setattr(frames_mod.os, "link", no_links)
+
+    out = tmp_path / "f000m05s.png"
+    partial = tmp_path / ".f000m05s.png.partial"
+    partial.write_bytes(b"the new frame")
+
+    frames_mod._publish_without_overwrite(partial, out)
+
+    assert out.read_bytes() == b"the new frame"
 
 
 def test_publishing_refuses_to_replace_an_existing_frame(tmp_path):

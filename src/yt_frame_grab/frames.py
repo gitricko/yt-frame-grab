@@ -96,7 +96,6 @@ def extract_frame(
     seconds: float,
     out_path: Path,
     ffmpeg: str,
-    refuse_existing: bool = False,
 ) -> Frame:
     """Extract the frame at ``seconds`` into ``out_path`` and return its metadata.
 
@@ -105,12 +104,15 @@ def extract_frame(
 
     The in-flight file is uniquely named (pid + monotonic counter), so two
     concurrent grabs of the same moment into the same directory cannot
-    overwrite each other's partial file; the published file is only created
-    by an atomic rename of the partial, which can never destroy an existing
-    frame.
+    overwrite each other's partial file.
+
+    Never overwriting is the default and the only behaviour: if ``out_path``
+    already exists, :class:`VideoUnavailable` is raised and the existing frame
+    is left untouched. There is no flag that turns that off, so no caller -
+    and no code path - can silently replace a frame that is already there.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if refuse_existing and out_path.exists():
+    if out_path.exists():
         raise VideoUnavailable(
             f"{out_path} already exists from an earlier grab; refusing to "
             "overwrite it - pick a different --out directory or delete the file"
@@ -141,13 +143,11 @@ def extract_frame(
 
         width, height = probe_size(frame=tmp_path, ffmpeg=ffmpeg)
         # Publish atomically once the frame is known good, so a failed probe
-        # never leaves a half-written or zero-byte file behind. Refusing an
-        # existing destination keeps the promised no-silent-overwrite rule
-        # even when two different videos both grab the same moment.
-        if refuse_existing:
-            _publish_without_overwrite(tmp_path, out_path)
-        else:
-            tmp_path.replace(out_path)
+        # never leaves a half-written or zero-byte file behind. The publish
+        # itself refuses to replace an existing frame, so the no-overwrite
+        # rule holds even when two different videos grab the same moment
+        # into the same directory at the same time.
+        _publish_without_overwrite(tmp_path, out_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -175,24 +175,50 @@ def _publish_without_overwrite(tmp_path: Path, out_path: Path) -> None:
     Creating a hard link is atomic and fails when the destination already
     exists, so the no-overwrite rule holds even for concurrent runs. The link
     is removed again straight away, leaving only the published frame behind.
+
+    Filesystems without hard-link support take the fallback below, which
+    reserves the destination with an exclusive create (``O_CREAT | O_EXCL``)
+    before moving the frame into it. The exclusive create is what makes the
+    collision impossible rather than merely unlikely: if the destination
+    exists, the create fails and nothing is touched.
     """
     try:
         os.link(tmp_path, out_path)
     except FileExistsError as exc:
-        raise VideoUnavailable(
-            f"{out_path} already exists from an earlier grab; refusing to "
-            "overwrite it - pick a different --out directory or delete the file"
-        ) from exc
+        raise _already_exists(out_path) from exc
     except OSError:
-        # Filesystems without hard-link support still get a safe publish: the
-        # destination is checked and moved into place, and the small race
-        # window is accepted rather than failing the whole extraction.
-        if out_path.exists():
-            raise VideoUnavailable(
-                f"{out_path} already exists from an earlier grab; refusing to "
-                "overwrite it - pick a different --out directory or delete the file"
-            ) from None
+        _publish_by_exclusive_create(tmp_path, out_path)
+
+
+def _publish_by_exclusive_create(tmp_path: Path, out_path: Path) -> None:
+    """Publish ``tmp_path`` onto ``out_path`` using an exclusive create.
+
+    Used when the filesystem cannot create hard links. The destination is
+    reserved with ``O_CREAT | O_EXCL``, which fails outright if the file is
+    already there - so a collision can never destroy an existing frame. The
+    reservation is then replaced by the finished frame with a rename, which
+    keeps the published content atomic.
+    """
+    try:
+        fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc:
+        raise _already_exists(out_path) from exc
+    os.close(fd)
+    try:
+        # Replace only the placeholder this function just reserved; no other
+        # file can own that name, because the exclusive create succeeded.
         tmp_path.replace(out_path)
+    except OSError:
+        out_path.unlink(missing_ok=True)
+        raise
+
+
+def _already_exists(out_path: Path) -> VideoUnavailable:
+    """The error every refusal to overwrite a frame reports."""
+    return VideoUnavailable(
+        f"{out_path} already exists from an earlier grab; refusing to "
+        "overwrite it - pick a different --out directory or delete the file"
+    )
 
 
 def _ffmpeg_time(seconds: float) -> str:

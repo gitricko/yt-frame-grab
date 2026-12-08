@@ -300,9 +300,7 @@ def _grab_all(
             name = frame_filename(stamp, image_format)
             out_path = out_dir / name
             try:
-                frame = extract_frame(
-                    video_path, stamp, out_path, ffmpeg, refuse_existing=True
-                )
+                frame = extract_frame(video_path, stamp, out_path, ffmpeg)
             except VideoUnavailable as exc:
                 raise click.ClickException(str(exc)) from exc
             key = (frame.width, frame.height)
